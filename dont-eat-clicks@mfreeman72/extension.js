@@ -60,8 +60,10 @@ let pendingSince = 0;
 let switching = false;
 
 // The panel actors the extension is holding highlighted (see _updateHover),
-// and the icon whose menu was just closed by a click in Hover mode.
+// every actor it has ever highlighted (see _clearStaleHover), and the icon
+// whose menu was just closed by a click in Hover mode.
 let hoveredActors = [];
+let watchedActors = [];
 let dismissedTarget = null;
 
 function _resetPending() {
@@ -284,8 +286,72 @@ function _releaseHover(actor) {
     try {
         if (typeof actor.is_finalized === "function" && actor.is_finalized())
             return;
+
+        // Clear St's own hover state as well as the pseudo class: a later
+        // sync_hover() would otherwise find the pointer still recorded on this
+        // actor and light it up again.
+        if (actor.hover)
+            actor.hover = false;
+
         actor.remove_style_pseudo_class("hover");
     } catch (e) { /* the actor may be going away */ }
+}
+
+function _isHovered(actor) {
+    try {
+        return !!actor.hover ||
+            (typeof actor.has_style_pseudo_class === "function" &&
+                actor.has_style_pseudo_class("hover"));
+    } catch (e) {
+        return false;
+    }
+}
+
+function _actorHasPoint(actor, x, y) {
+    try {
+        const [ax, ay] = actor.get_transformed_position();
+        const [aw, ah] = actor.get_transformed_size();
+        return x >= ax && x <= ax + aw && y >= ay && y <= ay + ah;
+    } catch (e) {
+        return false;
+    }
+}
+
+// A menu holds the panel's input grab, so the applet under the pointer never
+// sees the pointer leave - and St keeps the pointer recorded on it. When the
+// grab ends, an applet calling sync_hover() (the tray applet does whenever one
+// of its icons closes its own menu) hands the hover back from that stale
+// record, and the item stays lit with the mouse nowhere near it. Keep every
+// actor the extension has highlighted, and take the highlight away again as
+// soon as the pointer is not on it.
+function _clearStaleHover() {
+    if (!watchedActors.length)
+        return;
+
+    const [x, y] = global.get_pointer();
+
+    for (let i = watchedActors.length - 1; i >= 0; i--) {
+        const actor = watchedActors[i];
+
+        try {
+            if (!actor || (typeof actor.is_finalized === "function" && actor.is_finalized())) {
+                watchedActors.splice(i, 1);
+                continue;
+            }
+        } catch (e) {
+            watchedActors.splice(i, 1);
+            continue;
+        }
+
+        // An item an applet keeps lit itself (a tray icon whose menu is open)
+        // has its hover tracking paused: that highlight is the applet's to
+        // clear, not ours.
+        if (actor.track_hover === false || actor._menuHighlight)
+            continue;
+
+        if (_isHovered(actor) && !_actorHasPoint(actor, x, y))
+            _releaseHover(actor);
+    }
 }
 
 // While a menu has the pointer grab the panel gets no enter and leave events,
@@ -304,6 +370,9 @@ function _updateHover(actor, applet) {
     hoveredActors = chain;
 
     for (const current of chain) {
+        if (watchedActors.indexOf(current) === -1)
+            watchedActors.push(current);
+
         try {
             if (current.has_style_pseudo_class && current.has_style_pseudo_class("hover"))
                 continue;
@@ -520,6 +589,8 @@ function _pollHoverOnce() {
         return;
     }
 
+    _clearStaleHover();
+
     const current = _findOpenAppletMenu();
 
     // With no applet menu open the panel still gets ordinary enter and leave
@@ -643,6 +714,7 @@ function disable() {
     }
 
     _updateHover(null);
+    watchedActors = [];
 
     if (settings) {
         settings.finalize();
