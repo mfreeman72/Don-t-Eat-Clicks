@@ -21,6 +21,9 @@
 // Applets that build menus on demand can expose openMenuForActor(actor,
 // animate), returning true once a menu is on its way, and honouring animate
 // (false = no opening animation, for menus opened by the pointer alone).
+//
+// The extension only reads Cinnamon's state and adds one stage event handler;
+// it patches no Cinnamon class, signal handler or keybinding.
 
 const Clutter = imports.gi.Clutter;
 const GLib = imports.gi.GLib;
@@ -32,13 +35,15 @@ const MODE_SINGLE_CLICK = "single-click";
 const MODE_SWITCH = "dont-eat-clicks";
 const MODE_HOVER = "hover";
 
-// How often the pointer is checked while a panel menu is open, and how long it
-// has to rest on another applet before that applet's menu replaces the open
-// one. The poll runs at about frame rate so it notices the pointer arriving
-// almost at once; the short dwell is only there to keep a menu from flickering
-// open while the pointer skips over an applet without stopping on it.
-const POLL_INTERVAL_MS = 16;
-const HOVER_DWELL_MS = 30;
+// How often the pointer is checked while the extension has something to
+// follow, and how often while it has not: a menu holding the grab hides the
+// pointer from the panel, so the extension has to look at it often enough to
+// take over. The dwell is only there to keep a menu from flickering open while
+// the pointer skips over an applet without stopping on it. Times are taken from
+// GLib's monotonic clock, which a wall clock change cannot move.
+const POLL_FAST_MS = 16;
+const POLL_IDLE_MS = 100;
+const SWITCH_DWELL_MS = 30;
 
 // Hover mode opens menus by itself, so it waits a little longer before the
 // first one appears, and gives the pointer time to travel from an icon into the
@@ -51,24 +56,46 @@ let uuid = "dont-eat-clicks@mfreeman72";
 let settings = null;
 let bindings = null;
 let mode = MODE_CINNAMON;
+let panelEditMode = false;
 
 let capturedEventId = 0;
+let panelEditModeId = 0;
 let pollId = 0;
+let pollInterval = 0;
 
-let pendingTarget = null;
+let pendingKey = null;
 let pendingSince = 0;
 let switching = false;
 
 // The panel actors the extension is holding highlighted (see _updateHover),
-// every actor it has ever highlighted (see _clearStaleHover), and the icon
+// every actor it has ever highlighted (see _clearStaleHover), and the target
 // whose menu was just closed by a click in Hover mode.
 let hoveredActors = [];
 let watchedActors = [];
-let dismissedTarget = null;
+let dismissedKey = null;
 
 function _resetPending() {
-    pendingTarget = null;
+    pendingKey = null;
     pendingSince = 0;
+}
+
+// Drops everything that only made sense for the previous state: a half-waited
+// switch, a dismissed target, and the highlight the extension was holding.
+function _resetState() {
+    _resetPending();
+    switching = false;
+    dismissedKey = null;
+    _updateHover(null);
+}
+
+// Whether the GObject behind the actor is still there.
+function _alive(actor) {
+    try {
+        return !!actor &&
+            !(typeof actor.is_finalized === "function" && actor.is_finalized());
+    } catch (e) {
+        return false;
+    }
 }
 
 // The applet whose actor is `actor` or one of its ancestors, if any.
@@ -87,8 +114,11 @@ function _actorAt(x, y) {
 
 // Every menu the applet registered, whichever manager holds it: applets keep
 // their managers in different properties (menuManager, _menuManager,
-// _menusManager, overflowMenuManager, ...), so managers are found by shape.
-function _registeredMenus(applet) {
+// overflowMenuManager, ...), so managers are found by their _menus array.
+// There is no stock registry to ask instead - a menu is only reachable from its
+// manager or from the applet - and the applet properties are the only way to
+// find the menus of an applet the extension does not know.
+function _appletMenus(applet) {
     const menus = [];
     const add = menu => {
         if (menu instanceof PopupMenu.PopupMenu && menus.indexOf(menu) === -1)
@@ -103,83 +133,40 @@ function _registeredMenus(applet) {
     }
 
     for (const key of keys) {
-        let value;
+        // One guard for the whole property: a property of a wrapper that is
+        // going away can throw at any read.
         try {
-            value = applet[key];
-        } catch (e) {
-            continue;
-        }
+            const value = applet[key];
 
-        if (!value)
-            continue;
+            if (!value)
+                continue;
 
-        if (value instanceof PopupMenu.PopupMenu) {
-            add(value);
-        } else if (Array.isArray(value._menus)) {
-            for (const menu of value._menus)
-                add(menu);
-        } else if (Array.isArray(value)) {
-            for (const menu of value)
-                add(menu);
-        } else if (typeof value === 'object' && applet.actor) {
-            // Some applets keep their menu on a helper object (weather has it on
-            // this.ui). Only an applet-level menu counts here, so a helper's
-            // per-item menus are left alone.
-            for (const prop of ['menu', '_menu']) {
-                let nested;
-                try {
-                    nested = value[prop];
-                } catch (e) {
-                    continue;
+            if (value instanceof PopupMenu.PopupMenu) {
+                add(value);
+            } else if (Array.isArray(value._menus)) {
+                // A PopupMenuManager, or an applet's own list of menus.
+                value._menus.forEach(add);
+            } else if (Array.isArray(value)) {
+                value.forEach(add);
+            } else {
+                // Some applets keep their menu on a helper object (weather has
+                // it on this.ui). Only an applet-level menu counts here, so a
+                // helper's per-item menus are left alone.
+                for (const prop of ['menu', '_menu']) {
+                    const nested = value[prop];
+                    if (nested instanceof PopupMenu.PopupMenu && nested.sourceActor === applet.actor)
+                        add(nested);
                 }
-                if (nested instanceof PopupMenu.PopupMenu && nested.sourceActor === applet.actor)
-                    add(nested);
             }
-        }
+        } catch (e) { /* the applet may be going away */ }
     }
 
     return menus;
 }
 
-// The applet's own menu: the one its box opens when the applet is clicked.
-function _appletMenu(applet) {
-    if (!applet || !applet.actor)
-        return null;
-
-    for (const menu of _registeredMenus(applet)) {
-        if (menu !== applet._applet_context_menu && menu.sourceActor === applet.actor)
-            return menu;
-    }
-
-    return null;
-}
-
-// The menu registered for the thing under the pointer: a menu bar entry, a tray
-// icon, a launcher button, and so on.
-function _menuForActor(applet, actor) {
-    if (!applet || !actor)
-        return null;
-
-    const menus = _registeredMenus(applet);
-    let current = actor;
-
-    while (current) {
-        for (const menu of menus) {
-            if (menu !== applet._applet_context_menu && menu.sourceActor === current)
-                return menu;
-        }
-
-        if (current === applet.actor)
-            break;
-
-        current = current.get_parent();
-    }
-
-    return null;
-}
-
 // What a click on `actor` would open: a menu the applet builds on demand, a
-// registered menu, or the applet's own menu.
+// menu registered for the item under the pointer or one of its parents, or the
+// applet's own menu.
 function _menuTargetFor(applet, actor) {
     if (!applet || !actor)
         return null;
@@ -189,11 +176,21 @@ function _menuTargetFor(applet, actor) {
     if (typeof applet.openMenuForActor === "function")
         return { applet, actor, menu: null, onDemand: true };
 
-    const menu = _menuForActor(applet, actor);
-    if (menu)
-        return { applet, actor, menu };
+    if (!applet.actor)
+        return null;
 
-    const own = _appletMenu(applet);
+    const menus = _appletMenus(applet).filter(menu => menu !== applet._applet_context_menu);
+
+    for (let current = actor; current; current = current.get_parent()) {
+        const menu = menus.find(candidate => candidate.sourceActor === current);
+        if (menu)
+            return { applet, actor, menu };
+
+        if (current === applet.actor)
+            break;
+    }
+
+    const own = menus.find(menu => menu.sourceActor === applet.actor);
     return own ? { applet, actor, menu: own } : null;
 }
 
@@ -206,11 +203,10 @@ function _targetKey(target) {
     if (target.menu)
         return target.menu;
 
-    let actor = target.actor;
-    while (actor && target.applet && actor !== target.applet.actor) {
+    // The item the applet acts on: a tray icon, a menu bar button, ...
+    for (let actor = target.actor; actor && actor !== target.applet.actor; actor = actor.get_parent()) {
         if (actor._delegate)
             return actor._delegate;
-        actor = actor.get_parent();
     }
 
     return target.applet;
@@ -220,10 +216,8 @@ function _targetKey(target) {
 // the applet closes it the usual way.
 function _isCurrentMenuSource(current, actor) {
     const source = current && current.menu ? current.menu.sourceActor : null;
-    if (!source || !actor)
-        return false;
 
-    if (typeof source.is_finalized === "function" && source.is_finalized())
+    if (!source || !actor || !_alive(source))
         return false;
 
     return source === actor || source.contains(actor);
@@ -236,10 +230,7 @@ function _pointerInMenu(actor) {
         return false;
 
     for (const menu of global.menuStack || []) {
-        if (!menu || !menu.isOpen || !menu.actor)
-            continue;
-
-        if (typeof menu.actor.is_finalized === "function" && menu.actor.is_finalized())
+        if (!menu || !menu.isOpen || !_alive(menu.actor))
             continue;
 
         if (menu.actor === actor || menu.actor.contains(actor))
@@ -251,9 +242,8 @@ function _pointerInMenu(actor) {
 
 function _isAppletBox(actor) {
     try {
-        const classes = typeof actor.get_style_class_name === "function" ?
-            actor.get_style_class_name() || "" : "";
-        return classes.split(/\s+/).indexOf("applet-box") !== -1;
+        return typeof actor.has_style_class_name === "function" &&
+            actor.has_style_class_name("applet-box");
     } catch (e) {
         return false;
     }
@@ -267,16 +257,13 @@ function _isAppletBox(actor) {
 // left out.
 function _hoverChain(actor, applet) {
     const chain = [];
-    let current = actor;
 
-    while (current) {
+    for (let current = actor; current; current = current.get_parent()) {
         if (current.track_hover !== false && typeof current.add_style_pseudo_class === "function")
             chain.push(current);
 
-        if (_isAppletBox(current) || (applet && current === applet.actor))
+        if (applet ? current === applet.actor : _isAppletBox(current))
             break;
-
-        current = current.get_parent();
     }
 
     return chain;
@@ -284,7 +271,7 @@ function _hoverChain(actor, applet) {
 
 function _releaseHover(actor) {
     try {
-        if (typeof actor.is_finalized === "function" && actor.is_finalized())
+        if (!_alive(actor))
             return;
 
         // Clear St's own hover state as well as the pseudo class: a later
@@ -307,6 +294,9 @@ function _isHovered(actor) {
     }
 }
 
+// Whether the pointer is inside the actor's area. Clutter's own pick cannot be
+// used here: it only reports reactive actors, so a non-reactive actor under the
+// pointer (a label inside a box) would look unpointed-at.
 function _actorHasPoint(actor, x, y) {
     try {
         const [ax, ay] = actor.get_transformed_position();
@@ -333,12 +323,7 @@ function _clearStaleHover() {
     for (let i = watchedActors.length - 1; i >= 0; i--) {
         const actor = watchedActors[i];
 
-        try {
-            if (!actor || (typeof actor.is_finalized === "function" && actor.is_finalized())) {
-                watchedActors.splice(i, 1);
-                continue;
-            }
-        } catch (e) {
+        if (!_alive(actor)) {
             watchedActors.splice(i, 1);
             continue;
         }
@@ -359,12 +344,33 @@ function _clearStaleHover() {
 // opens - it looks as if the mouse were still on whichever applet it came from.
 // Hold the highlight on the applet under the pointer, and take it away again
 // when the pointer moves on.
+//
+// The highlight is left alone in two cases, because taking it away there made
+// an applet blink (the tray applet opened its menu and the held highlight
+// vanished for a moment):
+//   - the applet now holds the highlight itself, as it does while one of its
+//     icons has a menu open: the pseudo class belongs to the applet from then
+//     on, and it clears it when the menu closes;
+//   - the pointer is still on the actor, so the panel shows it hovered anyway:
+//     releasing it would clear St's own pointer record and leave the actor dark
+//     until the pointer moved.
+// A highlighted actor is still repaired by _clearStaleHover once the pointer is
+// away from it.
 function _updateHover(actor, applet) {
     const chain = actor ? _hoverChain(actor, applet) : [];
+    const [x, y] = global.get_pointer();
 
     for (const previous of hoveredActors) {
-        if (chain.indexOf(previous) === -1)
-            _releaseHover(previous);
+        if (chain.indexOf(previous) !== -1)
+            continue;
+
+        if (previous.track_hover === false || previous._menuHighlight)
+            continue;
+
+        if (_actorHasPoint(previous, x, y))
+            continue;
+
+        _releaseHover(previous);
     }
 
     hoveredActors = chain;
@@ -389,10 +395,8 @@ function _findOpenAppletMenu() {
 
     for (let i = stack.length - 1; i >= 0; i--) {
         const menu = stack[i];
-        if (!menu || !menu.isOpen || !menu.sourceActor)
-            continue;
 
-        if (typeof menu.sourceActor.is_finalized === "function" && menu.sourceActor.is_finalized())
+        if (!menu || !menu.isOpen || !menu.sourceActor || !_alive(menu.sourceActor))
             continue;
 
         const applet = _appletForActor(menu.sourceActor);
@@ -407,10 +411,7 @@ function _findOpenAppletMenu() {
 
 // Closes a menu along with any submenus it opened.
 function _closeMenuTree(menu) {
-    if (!menu)
-        return;
-
-    if (menu.actor && typeof menu.actor.is_finalized === "function" && menu.actor.is_finalized())
+    if (!menu || !_alive(menu.actor))
         return;
 
     for (const child of (menu._childMenus || []).slice())
@@ -425,9 +426,7 @@ function _closeMenuTree(menu) {
 // the click that follows. Refresh the hover of the chain being clicked, the way
 // Cinnamon does when a menu closes.
 function _syncHover(applet, actor) {
-    let current = actor;
-
-    while (current) {
+    for (let current = actor; current; current = current.get_parent()) {
         if (current.track_hover && typeof current.sync_hover === "function") {
             try {
                 current.sync_hover();
@@ -436,33 +435,13 @@ function _syncHover(applet, actor) {
 
         if (current === applet.actor)
             break;
-
-        current = current.get_parent();
     }
 }
 
-// Opens the target's menu. Animated when a click asked for it; menus that
-// appear because the pointer arrived do so at once, the way Cinnamon's own
-// menus do when they are switched rather than opened.
-function _openTarget(target, animate) {
-    if (!target)
-        return false;
-
-    if (target.onDemand)
-        return !!target.applet.openMenuForActor(target.actor, animate);
-
-    if (!target.menu || target.menu.isOpen)
-        return false;
-
-    if (target.applet._applet_tooltip)
-        target.applet._applet_tooltip.hide();
-
-    target.menu.open(animate !== false);
-    return target.menu.isOpen;
-}
-
-// Replaces the open menu with the target's menu. Returns true when the menus
-// were switched.
+// Opens the target's menu, replacing `current` when one is open. Animated when
+// a click asked for it; menus that appear because the pointer arrived do so at
+// once, the way Cinnamon's own menus do when they are switched rather than
+// opened.
 function _switchToTarget(target, current, animate) {
     if (!target || switching)
         return false;
@@ -475,7 +454,7 @@ function _switchToTarget(target, current, animate) {
             if (!target.applet.openMenuForActor(target.actor, animate))
                 return false;
 
-            if (current && current.menu.isOpen)
+            if (current)
                 _closeMenuTree(current.menu);
 
             return true;
@@ -487,7 +466,11 @@ function _switchToTarget(target, current, animate) {
         if (current)
             _closeMenuTree(current.menu);
 
-        return _openTarget(target, animate);
+        if (target.applet._applet_tooltip)
+            target.applet._applet_tooltip.hide();
+
+        target.menu.open(animate !== false);
+        return true;
     } finally {
         switching = false;
     }
@@ -495,10 +478,10 @@ function _switchToTarget(target, current, animate) {
 
 // Runs `action` once the pointer has stayed on the same target for `dwellMs`.
 function _dwell(key, dwellMs, action) {
-    const now = Date.now();
+    const now = GLib.get_monotonic_time() / 1000;
 
-    if (key !== pendingTarget) {
-        pendingTarget = key;
+    if (key !== pendingKey) {
+        pendingKey = key;
         pendingSince = now;
         return;
     }
@@ -510,17 +493,43 @@ function _dwell(key, dwellMs, action) {
     action();
 }
 
+// The stage handler and the poll are only worth their cost while the
+// extension has something to do: in Cinnamon Default mode it must not change
+// anything, so nothing is connected and no timer runs.
+function _setActive(active) {
+    if (active === (capturedEventId !== 0))
+        return;
+
+    global.log(`[${uuid}] ${active ? "watching the pointer" : "inactive"}`);
+
+    if (!active) {
+        global.stage.disconnect(capturedEventId);
+        capturedEventId = 0;
+
+        if (pollId !== 0) {
+            GLib.source_remove(pollId);
+            pollId = 0;
+        }
+
+        pollInterval = 0;
+        return;
+    }
+
+    capturedEventId = global.stage.connect("captured-event", _onCapturedEvent);
+
+    pollInterval = POLL_FAST_MS;
+    pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, pollInterval, _pollHover);
+}
+
 // A left click on a panel applet while another panel menu is open. The open
 // menu's manager would swallow this press to close its menu; instead the click
 // is given to the applet, which opens its menu (or does whatever it does).
 function _handleClick(event) {
-    if (mode !== MODE_SINGLE_CLICK && mode !== MODE_SWITCH && mode !== MODE_HOVER)
+    if (mode === MODE_CINNAMON || switching || panelEditMode)
         return Clutter.EVENT_PROPAGATE;
     if (event.type() !== Clutter.EventType.BUTTON_PRESS)
         return Clutter.EVENT_PROPAGATE;
     if (event.get_button() !== Clutter.BUTTON_PRIMARY)
-        return Clutter.EVENT_PROPAGATE;
-    if (switching || global.settings.get_boolean("panel-edit-mode"))
         return Clutter.EVENT_PROPAGATE;
 
     const current = _findOpenAppletMenu();
@@ -535,8 +544,7 @@ function _handleClick(event) {
         // Menus come and go with the pointer here. A click closes what is open
         // and must not bring the menu of the icon under the pointer straight
         // back, so that icon is left alone until the pointer moves away.
-        const target = applet ? _menuTargetFor(applet, actor) : null;
-        dismissedTarget = _targetKey(target);
+        dismissedKey = _targetKey(applet ? _menuTargetFor(applet, actor) : null);
         _resetPending();
         return Clutter.EVENT_PROPAGATE;
     }
@@ -582,11 +590,14 @@ function _onCapturedEvent(actor, event) {
 // when the pointer is over the panel itself, over a menu, or off the panel. In
 // Hover mode the menu follows the pointer: it is replaced or closed as soon as
 // the pointer is no longer on it or on the icon it belongs to.
+//
+// Returns whether the extension still has something to follow, which decides
+// how often the next check runs.
 function _pollHoverOnce() {
-    if (switching || global.settings.get_boolean("panel-edit-mode")) {
+    if (switching || panelEditMode) {
         _resetPending();
         _updateHover(null);
-        return;
+        return false;
     }
 
     _clearStaleHover();
@@ -595,93 +606,117 @@ function _pollHoverOnce() {
 
     // With no applet menu open the panel still gets ordinary enter and leave
     // events, so Cinnamon highlights what is under the pointer by itself and
-    // Hover mode is the only mode that has anything to do. Returning here keeps
-    // the fast poll down to a look at the menu stack while the pointer is idle.
+    // Hover mode is the only mode that has anything to do here.
     if (!current && mode !== MODE_HOVER) {
-        if (hoveredActors.length)
-            _updateHover(null);
-        _resetPending();
-        return;
+        _resetState();
+        return false;
     }
 
     const [x, y] = global.get_pointer();
     const actor = _actorAt(x, y);
     const applet = _appletForActor(actor);
+    const inMenu = _pointerInMenu(actor);
 
     // A menu has the grab, so the panel is not told where the pointer is: hold
     // the highlight of the applet under it, unless the pointer is in a menu.
-    _updateHover(applet && !_pointerInMenu(actor) ? actor : null, applet);
-
-    if (mode !== MODE_SWITCH && mode !== MODE_HOVER) {
-        _resetPending();
-        return;
-    }
+    _updateHover(applet && !inMenu ? actor : null, applet);
 
     if (!current) {
-        if (mode !== MODE_HOVER) {
-            _resetPending();
-            return;
-        }
-
+        // Hover mode, nothing open yet: open what the pointer rests on.
         const target = applet ? _menuTargetFor(applet, actor) : null;
         const key = _targetKey(target);
 
-        if (key !== dismissedTarget)
-            dismissedTarget = null;
+        if (key !== dismissedKey)
+            dismissedKey = null;
 
-        if (!target || key === dismissedTarget) {
+        if (!target || key === dismissedKey) {
             _resetPending();
-            return;
+            return true;
         }
 
         _dwell(key, HOVER_OPEN_DWELL_MS, () => {
-            if (!_openTarget(target, false))
-                dismissedTarget = key;
+            if (!_switchToTarget(target, null, false))
+                dismissedKey = key;
         });
-        return;
+        return true;
     }
 
-    if (_pointerInMenu(actor) || _isCurrentMenuSource(current, actor)) {
+    if (mode !== MODE_SWITCH && mode !== MODE_HOVER) {
         _resetPending();
-        return;
+        return true;
+    }
+
+    if (inMenu || _isCurrentMenuSource(current, actor)) {
+        _resetPending();
+        return true;
     }
 
     const target = applet ? _menuTargetFor(applet, actor) : null;
 
     if (target && target.menu !== current.menu) {
-        _dwell(_targetKey(target), HOVER_DWELL_MS, () => {
+        _dwell(_targetKey(target), SWITCH_DWELL_MS, () => {
             if (!_switchToTarget(target, current, false) && mode === MODE_HOVER)
                 _closeMenuTree(current.menu);
         });
-        return;
+        return true;
     }
 
     // Nothing to open where the pointer is.
     if (mode !== MODE_HOVER) {
         _resetPending();
-        return;
+        return true;
     }
 
     _dwell("close", HOVER_CLOSE_DWELL_MS, () => {
         _closeMenuTree(current.menu);
     });
+    return true;
 }
 
 function _pollHover() {
+    let active = false;
+
     try {
-        _pollHoverOnce();
+        active = _pollHoverOnce();
     } catch (e) {
         global.logError(`[${uuid}] Failed to follow the pointer: ${e}`);
     }
 
-    return true;
+    const interval = active ? POLL_FAST_MS : POLL_IDLE_MS;
+    if (interval === pollInterval)
+        return GLib.SOURCE_CONTINUE;
+
+    // The tick follows the work: it is fast only while there is something to
+    // follow. A timeout's interval cannot be changed, so the source is replaced
+    // here (not re-created on every tick) and pollId always holds the live one,
+    // which disable() then removes.
+    pollInterval = interval;
+    pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, interval, _pollHover);
+    return GLib.SOURCE_REMOVE;
 }
 
-function _onClickModeChanged(value) {
-    mode = value || (bindings ? bindings.clickMode : MODE_CINNAMON);
-    _resetPending();
-    dismissedTarget = null;
-    _updateHover(null);
+function _validMode(value) {
+    switch (value) {
+        case MODE_SINGLE_CLICK:
+        case MODE_SWITCH:
+        case MODE_HOVER:
+            return value;
+        default:
+            return MODE_CINNAMON;
+    }
+}
+
+function _onClickModeChanged() {
+    mode = _validMode(bindings ? bindings.clickMode : null);
+    _resetState();
+    _setActive(mode !== MODE_CINNAMON);
+}
+
+function _onPanelEditModeChanged() {
+    panelEditMode = global.settings.get_boolean("panel-edit-mode");
+
+    if (panelEditMode)
+        _resetState();
 }
 
 function init(metadata) {
@@ -691,29 +726,33 @@ function init(metadata) {
 function enable() {
     bindings = {};
     settings = new Settings.ExtensionSettings(bindings, uuid);
-    settings.bind("click-mode", "clickMode", _onClickModeChanged);
-    mode = bindings.clickMode || MODE_CINNAMON;
 
-    _resetPending();
-    switching = false;
-    dismissedTarget = null;
-    hoveredActors = [];
-    capturedEventId = global.stage.connect("captured-event", _onCapturedEvent);
-    pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, POLL_INTERVAL_MS, _pollHover);
+    panelEditMode = global.settings.get_boolean("panel-edit-mode");
+    panelEditModeId = global.settings.connect("changed::panel-edit-mode", _onPanelEditModeChanged);
+
+    settings.bind("click-mode", "clickMode", _onClickModeChanged);
+
+    // bind() only records the callback, so the current value is applied here;
+    // that sets the mode and, unless it is Cinnamon Default, starts the stage
+    // handler and the poll.
+    _resetState();
+    _onClickModeChanged();
 }
 
 function disable() {
-    if (capturedEventId !== 0) {
-        global.stage.disconnect(capturedEventId);
-        capturedEventId = 0;
+    _setActive(false);
+
+    if (panelEditModeId !== 0) {
+        global.settings.disconnect(panelEditModeId);
+        panelEditModeId = 0;
     }
 
-    if (pollId !== 0) {
-        GLib.source_remove(pollId);
-        pollId = 0;
-    }
+    // Unloading puts the panel back the way it was: the held highlight goes
+    // with it, even under the pointer, because no tick will repair it again.
+    for (const actor of hoveredActors)
+        _releaseHover(actor);
 
-    _updateHover(null);
+    _resetState();
     watchedActors = [];
 
     if (settings) {
@@ -723,8 +762,6 @@ function disable() {
 
     bindings = null;
     mode = MODE_CINNAMON;
-    switching = false;
-    dismissedTarget = null;
-    pendingTarget = null;
-    pendingSince = 0;
+    panelEditMode = false;
+    pollInterval = 0;
 }
