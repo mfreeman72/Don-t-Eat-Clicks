@@ -27,6 +27,7 @@
 
 const Clutter = imports.gi.Clutter;
 const GLib = imports.gi.GLib;
+const Config = imports.misc.config;
 const PopupMenu = imports.ui.popupMenu;
 const Settings = imports.ui.settings;
 
@@ -34,6 +35,9 @@ const MODE_CINNAMON = "cinnamon-default";
 const MODE_SINGLE_CLICK = "single-click";
 const MODE_SWITCH = "dont-eat-clicks";
 const MODE_HOVER = "hover";
+
+// The option label used by settings-schema.json.
+const SINGLE_CLICK_OPTION = "Single-Click Switch";
 
 // How often the pointer is checked while the extension has something to
 // follow, and how often while it has not: a menu holding the grab hides the
@@ -695,9 +699,55 @@ function _pollHover() {
     return GLib.SOURCE_REMOVE;
 }
 
+// Cinnamon 6.8 and later switch menus on a single click by themselves, so the
+// extension's Single-Click Switch mode does the same as Cinnamon Default there.
+function _hasNativeSingleClick() {
+    const parts = String(Config.PACKAGE_VERSION || "").split(".");
+    const major = parseInt(parts[0], 10) || 0;
+    const minor = parseInt(parts[1], 10) || 0;
+    return major > 6 || (major === 6 && minor >= 8);
+}
+
+// The settings window builds its dropdown from the options stored in the
+// settings file, so the options are changed through the settings API.
+// Single-Click Switch is removed on Cinnamon 6.8 and later, and put back after
+// Cinnamon Default on older versions (for example after a downgrade).
+function _syncClickOptions() {
+    const options = settings.getOptions("click-mode");
+    if (!options)
+        return;
+
+    const native = _hasNativeSingleClick();
+    const labels = Object.keys(options);
+    const hasSingleClick = labels.some(label => options[label] === MODE_SINGLE_CLICK);
+
+    if (native && !hasSingleClick)
+        return;
+    if (!native && hasSingleClick)
+        return;
+
+    const changed = {};
+    for (const label of labels) {
+        if (options[label] === MODE_SINGLE_CLICK)
+            continue;
+
+        changed[label] = options[label];
+        if (!native && options[label] === MODE_CINNAMON)
+            changed[SINGLE_CLICK_OPTION] = MODE_SINGLE_CLICK;
+    }
+
+    if (!native && !Object.values(changed).includes(MODE_SINGLE_CLICK))
+        changed[SINGLE_CLICK_OPTION] = MODE_SINGLE_CLICK;
+
+    settings.setOptions("click-mode", changed);
+}
+
 function _validMode(value) {
     switch (value) {
         case MODE_SINGLE_CLICK:
+            // On Cinnamon 6.8 and later Cinnamon Default already switches menus
+            // on a single click.
+            return _hasNativeSingleClick() ? MODE_CINNAMON : MODE_SINGLE_CLICK;
         case MODE_SWITCH:
         case MODE_HOVER:
             return value;
@@ -707,6 +757,15 @@ function _validMode(value) {
 }
 
 function _onClickModeChanged() {
+    // A settings window opened before the option was removed still lists
+    // Single-Click Switch. If it saves that value, put the value back to
+    // Cinnamon Default and remove the option again. The window picks up the new
+    // value from the settings file; its list changes when it is opened again.
+    if (bindings && bindings.clickMode === MODE_SINGLE_CLICK && _hasNativeSingleClick())
+        settings.setValue("click-mode", MODE_CINNAMON);
+
+    _syncClickOptions();
+
     mode = _validMode(bindings ? bindings.clickMode : null);
     _resetState();
     _setActive(mode !== MODE_CINNAMON);
